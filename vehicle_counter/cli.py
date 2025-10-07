@@ -23,13 +23,19 @@ def main():
     parser.add_argument("--progress-interval", type=int, default=10000,
                         help="Rows between simple progress prints if tqdm is not available (default: 10k).")
 
-    parser.add_argument("--output-dir", default=None,
-                        help="If set, matched rows are appended to CSV files in this directory named as {REG_YEAR}.csv")
+    parser.add_argument("--output-dir", default="./output",
+                        help="Directory to save matched rows, files named {REG_YEAR}.csv (default: ./output)")
+    parser.add_argument("--no-output", action="store_true",
+                        help="Disable writing matched rows to output directory.")
+
+    parser.add_argument("--min-total-weight", type=float, default=None,
+                        help="If set, only rows with TOTAL_WEIGHT > this value will be counted/exported.")
 
     args = parser.parse_args()
 
-    if args.output_dir:
-        os.makedirs(args.output_dir, exist_ok=True)
+    output_dir = None if args.no_output else (args.output_dir or "./output")
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
 
     summary = run(
         data_dir=args.data_dir,
@@ -40,16 +46,17 @@ def main():
         quiet=args.quiet,
         progress=(not args.no_progress),
         progress_interval=args.progress_interval,
-        output_dir=args.output_dir,
+        output_dir=output_dir,
+        min_total_weight=args.min_total_weight,
     )
 
     if not args.quiet:
-        print("\n=== Результат ===")
-        print(f"Файлів опрацьовано: {summary.processed_files}")
-        print(f"Загальна кількість: {summary.total_rows}")
-        print(f"Підходящих:         {summary.total_matched}")
-        print(f"Пропущено:          {summary.total_skipped}")
-        print(f"Помилок:            {summary.total_errors}")
+        print("\n=== SUMMARY ===")
+        print(f"Files processed: {summary.processed_files}")
+        print(f"Total rows:      {summary.total_rows}")
+        print(f"Matched:         {summary.total_matched}")
+        print(f"Skipped:         {summary.total_skipped}")
+        print(f"Errors:          {summary.total_errors}")
 
     if args.report:
         try:

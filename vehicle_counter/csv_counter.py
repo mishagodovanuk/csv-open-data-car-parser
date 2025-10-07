@@ -7,13 +7,12 @@ import os
 import re
 from dataclasses import dataclass, asdict
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Dict
 
 try:
     from tqdm import tqdm
 except Exception:
     tqdm = None
-
 try:
     import chardet
 except Exception:
@@ -22,7 +21,8 @@ except Exception:
 SEMICOLON = ";"
 DATE_PATTERNS = ["%d.%m.%Y", "%d.%m.%y"]
 YEAR_ONLY_RE = re.compile(r"^\s*(\d{4})\s*$")
-REQUIRED_FIELDS = ["D_REG", "MAKE_YEAR"]
+
+MANDATORY = ["MAKE_YEAR"]
 
 
 @dataclass
@@ -44,11 +44,10 @@ class Summary:
     per_file: list
 
 
+
 def detect_encoding(path: str, preferred: Optional[str] = None) -> str:
-    """1) preferred → 2) chardet → 3) utf-8-sig → utf-8 → cp1251."""
     if preferred:
         return preferred
-
     if chardet is not None:
         try:
             with open(path, "rb") as fb:
@@ -59,7 +58,6 @@ def detect_encoding(path: str, preferred: Optional[str] = None) -> str:
                     return "utf-8-sig" if "utf-8" in enc else enc
         except Exception:
             pass
-
     for enc in ("utf-8-sig", "utf-8"):
         try:
             with open(path, "r", encoding=enc) as f:
@@ -82,25 +80,59 @@ def open_text_handles(path: str, encoding: str):
         return text, raw, False
 
 
+
+def _norm_header(name: str) -> str:
+    s = (name or "").strip().strip('"').strip("'")
+    s = re.sub(r"[\s\-]+", "_", s)
+    return s.upper()
+
+
+def build_header_map(fieldnames: List[str]) -> Dict[str, str]:
+    m: Dict[str, str] = {}
+    for h in fieldnames or []:
+        m[_norm_header(h)] = h
+    return m
+
+
+def resolve_columns(fieldnames: List[str], mandatory: List[str], optional: List[str]) -> Dict[str, Optional[str]]:
+    mapping = build_header_map(fieldnames)
+    resolved: Dict[str, Optional[str]] = {}
+
+    def _find(canon: str) -> Optional[str]:
+        real = mapping.get(canon)
+        if not real:
+            alt = canon.replace("_", "")
+            real = mapping.get(alt)
+        return real
+
+    for canon in mandatory:
+        real = _find(canon)
+        if not real:
+            raise ValueError(f"Missing required column: {canon} (headers: {fieldnames})")
+        resolved[canon] = real
+
+    for canon in optional:
+        resolved[canon] = _find(canon)
+
+    return resolved
+
+
 def parse_year_from_d_reg(val: str) -> Optional[int]:
     if not val:
         return None
     val = val.strip().strip('"').strip("'")
-
     m = YEAR_ONLY_RE.match(val)
     if m:
         try:
             return int(m.group(1))
         except ValueError:
             return None
-
     for pat in DATE_PATTERNS:
         try:
             dt = datetime.strptime(val, pat)
             return dt.year
         except ValueError:
             continue
-
     m4 = re.search(r"(\d{4})", val)
     if m4:
         try:
@@ -125,12 +157,45 @@ def parse_make_year(val: str) -> Optional[int]:
         return None
 
 
+def parse_total_weight(val: str) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip().strip('"').strip("'")
+    if not s:
+        return None
+    s = s.replace(" ", "").replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        m = re.search(r"(\d+(?:\.\d+)?)", s)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+
+def read_existing_output_header(path: str) -> Optional[List[str]]:
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                r = csv.reader(f, delimiter=SEMICOLON, quotechar='"')
+                return next(r, None)
+    except Exception:
+        return None
+    return None
+
+
+# ---------- core ----------
+
 def process_file(path: str, max_diff: int, use_abs: bool, encoding_hint: Optional[str],
                  quiet: bool, progress: bool, progress_interval: int,
-                 output_dir: Optional[str]) -> FileStats:
+                 output_dir: Optional[str], min_total_weight: Optional[float]) -> FileStats:
     enc = detect_encoding(path, encoding_hint)
     stats = FileStats(file=os.path.basename(path))
     show_progress = progress and not quiet
+    current_year = datetime.now().year
 
     file_size = None
     if os.path.isfile(path) and not path.lower().endswith(".gz"):
@@ -141,7 +206,6 @@ def process_file(path: str, max_diff: int, use_abs: bool, encoding_hint: Optiona
 
     text_f, raw_f, is_gz = open_text_handles(path, enc)
 
-    # tqdm
     pbar = None
     if show_progress and tqdm is not None:
         try:
@@ -161,8 +225,7 @@ def process_file(path: str, max_diff: int, use_abs: bool, encoding_hint: Optiona
     writer = None
     out_fp = None
     out_path = None
-    out_header_written = False
-    file_reg_year: Optional[int] = None  # рік "файлу" беремо з першого валідного D_REG
+    file_reg_year: Optional[int] = None
 
     try:
         next_mark = 0
@@ -171,50 +234,69 @@ def process_file(path: str, max_diff: int, use_abs: bool, encoding_hint: Optiona
         if reader.fieldnames:
             reader.fieldnames = [h.strip().strip('"').strip("'") for h in reader.fieldnames]
 
-        missing = [c for c in REQUIRED_FIELDS if c not in (reader.fieldnames or [])]
-        if missing:
+        optional = ["D_REG"]
+        if min_total_weight is not None:
+            optional.append("TOTAL_WEIGHT")
+
+        try:
+            cols = resolve_columns(reader.fieldnames or [], MANDATORY, optional)
+            col_MAKE_YEAR = cols["MAKE_YEAR"]
+            col_D_REG = cols.get("D_REG")
+            col_TOTAL_WEIGHT = cols.get("TOTAL_WEIGHT")
+        except ValueError as e:
             stats.errors += 1
             if not quiet:
-                print(f"[{os.path.basename(path)}] Missing required columns: {missing}", flush=True)
+                print(f"[{os.path.basename(path)}] {e}", flush=True)
             return stats
+
+        norm2orig_this_file = build_header_map(reader.fieldnames)
 
         for row in reader:
             stats.total_rows += 1
 
-            reg_year = parse_year_from_d_reg(row.get("D_REG", ""))
-            make_year = parse_make_year(row.get("MAKE_YEAR"))
-
-            if file_reg_year is None and reg_year is not None:
-                file_reg_year = reg_year
-
-            if reg_year is None or make_year is None:
+            make_year = parse_make_year(row.get(col_MAKE_YEAR))
+            if make_year is None:
                 stats.skipped += 1
             else:
-                diff = reg_year - make_year
+                diff = current_year - make_year
                 if use_abs:
                     diff = abs(diff)
-                if (0 <= diff <= max_diff) if not use_abs else (diff <= max_diff):
+                cond_year = (0 <= diff <= max_diff) if not use_abs else (diff <= max_diff)
+
+                cond_weight = True
+                if min_total_weight is not None:
+                    w = parse_total_weight(row.get(col_TOTAL_WEIGHT, "")) if col_TOTAL_WEIGHT else None
+                    cond_weight = (w is not None and w > float(min_total_weight))
+
+                is_match = cond_year and cond_weight
+                if is_match:
                     stats.matched += 1
 
-                    if output_dir:
-                        if writer is None:
-                            year_for_name = file_reg_year if file_reg_year is not None else reg_year
-                            if year_for_name is None:
-                                year_for_name = "unknown_year"
-
-                            out_path = os.path.join(output_dir, f"{year_for_name}.csv")
-
-                            need_header = True
-                            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                                need_header = False
-
+                if file_reg_year is None and col_D_REG:
+                    d_reg_year_real = parse_year_from_d_reg(row.get(col_D_REG, ""))
+                    if d_reg_year_real is not None:
+                        file_reg_year = d_reg_year_real
+                        if output_dir and writer is None:
+                            out_path = os.path.join(output_dir, f"{file_reg_year}.csv")
+                            existing_header = read_existing_output_header(out_path)
+                            header_to_use = existing_header or reader.fieldnames
                             out_fp = open(out_path, "a", encoding="utf-8", newline="")
-                            writer = csv.DictWriter(out_fp, fieldnames=reader.fieldnames, delimiter=SEMICOLON, quotechar='"')
-                            if need_header:
+                            writer = csv.DictWriter(out_fp, fieldnames=header_to_use,
+                                                    delimiter=SEMICOLON, quotechar='"')
+                            if not existing_header:
                                 writer.writeheader()
-                                out_header_written = True
+                            if not quiet:
+                                print(f"[WRITE] {out_path}", flush=True)
 
-                        writer.writerow({k: row.get(k, "") for k in reader.fieldnames})
+                if output_dir and writer is not None and is_match:
+                    out_row = {}
+                    for h in writer.fieldnames:
+                        if h in row:
+                            out_row[h] = row.get(h, "")
+                        else:
+                            alt = norm2orig_this_file.get(_norm_header(h))
+                            out_row[h] = row.get(alt, "") if alt else ""
+                    writer.writerow(out_row)
 
             if pbar is not None:
                 try:
@@ -237,6 +319,20 @@ def process_file(path: str, max_diff: int, use_abs: bool, encoding_hint: Optiona
         if not quiet:
             print(f"[ERROR] {os.path.basename(path)}: {e}", flush=True)
     finally:
+        try:
+            if output_dir and (writer is None) and (stats.total_rows > 0):
+                out_path = os.path.join(output_dir, "unknown_year.csv")
+                if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                    with open(out_path, "a", encoding="utf-8", newline="") as tmp_fp:
+                        headers = reader.fieldnames or ["D_REG", "MAKE_YEAR"]
+                        tmp_writer = csv.DictWriter(tmp_fp, fieldnames=headers,
+                                                    delimiter=SEMICOLON, quotechar='"')
+                        tmp_writer.writeheader()
+                if not quiet:
+                    print(f"[WRITE] {out_path}", flush=True)
+        except Exception:
+            pass
+
         try:
             if out_fp:
                 out_fp.close()
@@ -272,7 +368,7 @@ def summarize(stats_list: List[FileStats]) -> Summary:
 
 def run(data_dir: str, pattern: str, max_diff: int, use_abs: bool, encoding_hint: Optional[str],
         quiet: bool, progress: bool, progress_interval: int,
-        output_dir: Optional[str]) -> Summary:
+        output_dir: Optional[str], min_total_weight: Optional[float]) -> Summary:
     import glob
 
     paths = sorted(glob.glob(os.path.join(data_dir, pattern)))
@@ -290,7 +386,7 @@ def run(data_dir: str, pattern: str, max_diff: int, use_abs: bool, encoding_hint
             p, max_diff=max_diff, use_abs=use_abs,
             encoding_hint=encoding_hint, quiet=quiet,
             progress=progress, progress_interval=progress_interval,
-            output_dir=output_dir,
+            output_dir=output_dir, min_total_weight=min_total_weight,
         )
         stats_list.append(stats)
         if not quiet:
